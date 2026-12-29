@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+# Словари неизменяемых частей названий (чтобы можно было подставлять окончания)
 MONTHS_RU = {
     "январ": 1,
     "феврал": 2,

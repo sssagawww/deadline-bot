@@ -1,5 +1,6 @@
 import logging
 import re
+from zoneinfo import ZoneInfo
 
 from aiogram import F, Router
 from aiogram.filters import Command, CommandStart
@@ -20,12 +21,19 @@ UNCERTAINTY_RE = re.compile(
     r"\b(кажет\w*|может|наверн\w*|врод\w*|уточн\w*|примерн\w*|не\s+точн\w*|или\s+.+\s+или)\b",
     re.I,
 )
+PLACEHOLDER_DATE_RE = re.compile(r"[<>]|ближайш\w+|позже|неизвест\w+|следующ\w+", re.I)
 
 FIELD_LABELS_RU = {
     "subject": "предмет",
     "summary": "суть задания",
     "due_date": "дата и время",
 }
+
+WORK_TYPE_SUBJECT_RE = re.compile(
+    r"^(лаб\w*|лабораторн\w*(\s+работ\w*)?|дз|домаш\w*(\s+задан\w*)?|домашк\w*|"
+    r"практик\w*|курсов\w*|контрольн\w*|презентац\w*|отч[её]т\w*|реферат\w*|задани\w*)$",
+    re.I,
+)
 
 
 class TaskStates(StatesGroup):
@@ -54,6 +62,37 @@ def _format_card(task: DeadlineTask) -> str:
     )
 
 
+def _format_missing_message(missing: list[str]) -> str:
+    labels = list(dict.fromkeys(FIELD_LABELS_RU.get(field, field) for field in missing))
+    return (
+        f"Не хватает данных ({', '.join(labels)}). "
+        "Напишите недостающее одним сообщением (например: «Матан, 2026-12-30 18:00»)."
+    )
+
+
+def _sanitize_due_date(due_str: str | None) -> str | None:
+    if not due_str:
+        return None
+    cleaned = due_str.strip()
+    if not cleaned or PLACEHOLDER_DATE_RE.search(cleaned):
+        return None
+    return cleaned
+
+
+def _sanitize_subject(subject: str | None) -> str | None:
+    if not subject:
+        return None
+    cleaned = " ".join(subject.strip().split())
+    if not cleaned or WORK_TYPE_SUBJECT_RE.match(cleaned):
+        return None
+    return cleaned
+
+
+def _to_local_str(dt) -> str:
+    local_dt = dt.astimezone(ZoneInfo(TIMEZONE)) if getattr(dt, "tzinfo", None) is not None else dt
+    return local_dt.strftime("%Y-%m-%d %H:%M")
+
+
 def _tasks_delete_kb(rows: list[tuple]) -> InlineKeyboardMarkup | None:
     buttons: list[InlineKeyboardButton] = []
     for task_id, _subject, _summary, _due_at, reminded in rows:
@@ -67,7 +106,7 @@ def _tasks_delete_kb(rows: list[tuple]) -> InlineKeyboardMarkup | None:
     if not buttons:
         return None
 
-    rows_kb = [buttons[i : i + 3] for i in range(0, len(buttons), 3)]
+    rows_kb = [buttons[i: i + 3] for i in range(0, len(buttons), 3)]
     return InlineKeyboardMarkup(inline_keyboard=rows_kb)
 
 
@@ -130,66 +169,82 @@ async def cmd_clear(message: Message) -> None:
     )
 
 
+# Срабатывает, если бот ждёт недостающие поля черновика
 @router.message(TaskStates.waiting_missing, F.text)
 async def handle_missing_reply(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     draft_data = dict(data.get("draft") or {})
     reply_text = (message.text or "").strip()
+    raw_base = data.get("raw_text", "")
 
     parsed_dt = parse_freeform_date(reply_text, timezone_name=TIMEZONE, default_hour=18)
     if (
             parsed_dt is not None
-            and not draft_data.get("due_date")
+            and not _sanitize_due_date(draft_data.get("due_date"))
             and draft_data.get("subject")
             and draft_data.get("summary")
     ):
-        draft_data["due_date"] = parsed_dt.strftime("%Y-%m-%d %H:%M")
+        draft_data["due_date"] = _to_local_str(parsed_dt)
         draft_data["missing_fields"] = [
             f for f in (draft_data.get("missing_fields") or []) if f != "due_date"
         ]
         task = DeadlineTask(**draft_data)
+        updated_raw = f"{raw_base}\nУточнение: {reply_text}" if raw_base else reply_text
         await state.set_state(TaskStates.waiting_confirm)
-        await state.update_data(draft=task.model_dump())
+        await state.update_data(raw_text=updated_raw, draft=task.model_dump())
         await message.answer(_format_card(task), reply_markup=_confirm_kb())
         return
 
-    combined = f"{data.get('raw_text', '')}\nУточнение: {reply_text}"
-    await _process_text(message, state, combined)
+    combined = f"{raw_base}\nУточнение: {reply_text}" if raw_base else reply_text
+    await _process_text(message, state, combined, draft_data=draft_data)
 
 
+# Срабатывает, когда пользователь нажал "Исправить"
 @router.message(TaskStates.waiting_edit, F.text)
 async def handle_edit_reply(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     reply_text = (message.text or "").strip()
     prev_draft = dict(data.get("draft") or {})
+    raw_base = data.get("raw_text", "")
 
-    combined = f"{data.get('raw_text', '')}\nИсправление пользователя: {reply_text}"
+    combined = f"{raw_base}\nИсправление пользователя: {reply_text}" if raw_base else reply_text
     await message.bot.send_chat_action(chat_id=message.chat.id, action="typing")
     task = await parse_deadline(combined)
 
     if task.fallback:
         if prev_draft:
             fallback_task = DeadlineTask(**prev_draft)
-            parsed_dt = parse_freeform_date(reply_text, timezone_name=TIMEZONE, default_hour=18)
-            if parsed_dt is not None:
-                fallback_task.due_date = parsed_dt.strftime("%Y-%m-%d %H:%M")
+            if not _sanitize_due_date(fallback_task.due_date):
+                parsed_dt = parse_freeform_date(reply_text, timezone_name=TIMEZONE, default_hour=18)
+                if parsed_dt is not None:
+                    fallback_task.due_date = _to_local_str(parsed_dt)
+                    fallback_task.missing_fields = [
+                        f for f in (fallback_task.missing_fields or []) if f != "due_date"
+                    ]
             await state.set_state(TaskStates.waiting_confirm)
-            await state.update_data(draft=fallback_task.model_dump())
+            await state.update_data(raw_text=combined, draft=fallback_task.model_dump())
             await message.answer(
                 "ИИ временно не ответил, оставил текущий черновик:\n" + _format_card(fallback_task),
                 reply_markup=_confirm_kb(),
             )
             return
-        await message.answer("Не удалось разобрать сообщение (сбой ИИ/формата). Попробуйте ещё раз или /cancel.")
+        await message.answer(
+            "Не удалось разобрать сообщение (сбой ИИ/формата). Попробуйте ещё раз или /cancel."
+        )
         return
 
-    # Восстанавливаем поля из старого черновика, если модель их обнулила
     if not task.subject and prev_draft.get("subject"):
         task.subject = prev_draft["subject"]
     if not task.summary and prev_draft.get("summary"):
         task.summary = prev_draft["summary"]
+
+    task.subject = _sanitize_subject(task.subject)
+    if not task.subject:
+        task.subject = _sanitize_subject(prev_draft.get("subject"))
+
+    task.due_date = _sanitize_due_date(task.due_date)
     if not task.due_date and prev_draft.get("due_date"):
-        task.due_date = prev_draft["due_date"]
+        task.due_date = _sanitize_due_date(prev_draft["due_date"])
 
     due_dt = parse_due_date(task.due_date, TIMEZONE)
     missing = [f for f in task.missing_fields if not (f == "due_date" and due_dt is not None)]
@@ -201,16 +256,15 @@ async def handle_edit_reply(message: Message, state: FSMContext) -> None:
         missing.append("due_date")
     missing = list(dict.fromkeys(missing))
 
-    await state.update_data(draft=task.model_dump())
+    await state.update_data(raw_text=combined, draft=task.model_dump())
     if missing:
         await state.set_state(TaskStates.waiting_missing)
-        await message.answer(
-            f"Не хватает данных ({', '.join(missing)}). Напишите недостающее одним сообщением."
-        )
+        await message.answer(_format_missing_message(missing))
         return
 
     await state.set_state(TaskStates.waiting_confirm)
     await message.answer(_format_card(task), reply_markup=_confirm_kb())
+
 
 @router.message(F.text | F.caption)
 async def handle_forwarded_or_text(message: Message, state: FSMContext) -> None:
@@ -232,7 +286,8 @@ async def _process_text(
         message: Message,
         state: FSMContext,
         raw_text: str,
-        draft_data: dict | None = None) -> None:
+        draft_data: dict | None = None,
+) -> None:
     await message.bot.send_chat_action(chat_id=message.chat.id, action="typing")
     task = await parse_deadline(raw_text)
 
@@ -240,36 +295,56 @@ async def _process_text(
         logger.info("Decision chat=%s route=fallback", message.chat.id)
         if draft_data:
             fallback_task = DeadlineTask(**draft_data)
-            parsed_dt = parse_freeform_date(raw_text, timezone_name=TIMEZONE, default_hour=18)
-            if parsed_dt is not None:
-                fallback_task.due_date = parsed_dt.strftime("%Y-%m-%d %H:%M")
+            if not _sanitize_due_date(fallback_task.due_date):
+                parsed_dt = parse_freeform_date(raw_text, timezone_name=TIMEZONE, default_hour=18)
+                if parsed_dt is not None:
+                    fallback_task.due_date = _to_local_str(parsed_dt)
+                    fallback_task.missing_fields = [
+                        f for f in (fallback_task.missing_fields or []) if f != "due_date"
+                    ]
             await state.set_state(TaskStates.waiting_confirm)
-            await state.update_data(draft=fallback_task.model_dump())
+            await state.update_data(raw_text=raw_text, draft=fallback_task.model_dump())
             await message.answer(
                 "ИИ временно не ответил, оставил текущий черновик:\n" + _format_card(fallback_task),
                 reply_markup=_confirm_kb(),
             )
             return
-        await message.answer("Не удалось разобрать сообщение (сбой ИИ/формата). Попробуйте ещё раз или /cancel.")
+        await message.answer(
+            "Не удалось разобрать сообщение (сбой ИИ/формата). Попробуйте ещё раз или /cancel."
+        )
         return
 
     if not task.is_deadline:
         logger.info("Decision chat=%s route=not_deadline conf=%.2f", message.chat.id, task.confidence)
-        await message.answer("Не похоже на задание с дедлайном. Перешлите другое сообщение или /cancel.")
+        await message.answer(
+            "Не похоже на задание с дедлайном. Перешлите другое сообщение или /cancel."
+        )
         return
 
+    if draft_data:
+        if not task.subject and draft_data.get("subject"):
+            task.subject = draft_data["subject"]
+        if not task.summary and draft_data.get("summary"):
+            task.summary = draft_data["summary"]
+
+    task.subject = _sanitize_subject(task.subject)
+    if draft_data and not task.subject:
+        task.subject = _sanitize_subject(draft_data.get("subject"))
+
+    task.due_date = _sanitize_due_date(task.due_date)
     due_dt = parse_due_date(task.due_date, TIMEZONE)
     if due_dt is None:
         fallback_dt = parse_freeform_date(raw_text, timezone_name=TIMEZONE, default_hour=18)
         if fallback_dt is not None:
-            due_dt = fallback_dt.replace(tzinfo=None)
-            task.due_date = due_dt.strftime("%Y-%m-%d %H:%M")
-            task.missing_fields = [f for f in task.missing_fields if f != "due_date"]
+            due_dt = parse_due_date(_to_local_str(fallback_dt), TIMEZONE)
+            if due_dt is not None:
+                task.due_date = due_dt.strftime("%Y-%m-%d %H:%M")
+                task.missing_fields = [f for f in task.missing_fields if f != "due_date"]
 
     if UNCERTAINTY_RE.search(raw_text):
         task.confidence = min(task.confidence, 0.5)
 
-    missing = list(task.missing_fields)
+    missing = [f for f in task.missing_fields if not (f == "due_date" and due_dt is not None)]
     if not task.subject:
         missing.append("subject")
     if not task.summary:
@@ -287,15 +362,9 @@ async def _process_text(
     )
 
     if missing:
-        missing_labels = list(
-            dict.fromkeys(FIELD_LABELS_RU.get(field, field) for field in missing)
-        )
         await state.set_state(TaskStates.waiting_missing)
         await state.update_data(raw_text=raw_text, draft=task.model_dump())
-        await message.answer(
-            f"Не хватает данных ({', '.join(missing_labels)}). "
-            "Напишите недостающее одним сообщением (например: «Матан, 2026-12-30 18:00»)."
-        )
+        await message.answer(_format_missing_message(missing))
         return
 
     if task.confidence < CONFIDENCE_THRESHOLD:
@@ -316,7 +385,8 @@ async def _process_text(
 async def cb_save_task(callback: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
     task = DeadlineTask(**data["draft"])
-    due_dt = parse_due_date(task.due_date, TIMEZONE)
+    cleaned_due = _sanitize_due_date(task.due_date)
+    due_dt = parse_due_date(cleaned_due, TIMEZONE)
     if not callback.message or due_dt is None:
         await callback.answer("Ошибка данных задачи", show_alert=True)
         return
@@ -328,7 +398,9 @@ async def cb_save_task(callback: CallbackQuery, state: FSMContext) -> None:
         due_dt,
     )
     await state.clear()
-    await callback.message.edit_text(f"Сохранено #{task_id}: {task.subject} ({due_dt:%Y-%m-%d %H:%M}).")
+    await callback.message.edit_text(
+        f"Сохранено #{task_id}: {task.subject} ({due_dt:%Y-%m-%d %H:%M})."
+    )
     await callback.answer()
 
 

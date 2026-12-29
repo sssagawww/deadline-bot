@@ -6,6 +6,7 @@ from config import DB_PATH, TIMEZONE
 from date_parser import parse_freeform_date
 
 
+# Создание таблицы (SQLite)
 def init_db() -> None:
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
